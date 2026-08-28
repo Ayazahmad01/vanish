@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Vanish - one-time, zero-knowledge secret links. A single Lambda behind a
+  Function URL serves the UI and the API; DynamoDB holds ciphertext with a TTL.
+  Sized to sit inside the AWS Free Tier.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: vanish
+    AllowedPattern: "[a-z0-9-]{3,24}"
+    Description: Lowercase name used to prefix created resources.
+  MaxConcurrency:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 50
+    Description: >
+      Reserved concurrency for the function - the cost and abuse ceiling for a
+      public endpoint. Leave at 0 to skip the reservation. A brand-new AWS
+      account has a total concurrency quota of 10, and Lambda refuses any
+      reservation that would leave fewer than 10 unreserved, so 0 is the only
+      value that deploys until you request a quota increase.
+
+Conditions:
+  ReserveConcurrency: !Not [!Equals [!Ref MaxConcurrency, 0]]
+
+Resources:
+  # Ciphertext only. 'expiresAt' is a unix timestamp; DynamoDB sweeps expired
+  # items for free, and the function double-checks the deadline on read because
+  # TTL deletion is eventual (typically within 48 hours), not immediate.
+  SecretsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    Properties:
+      TableName: !Sub "${ProjectName}-secrets"
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      # Provisioned 5/5 sits well inside the always-free 25 RCU / 25 WCU.
+      # Swap to BillingMode: PAY_PER_REQUEST if you expect spiky traffic.
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        # Deliberately off. Backups of one-time secrets defeat the point.
+        PointInTimeRecoveryEnabled: false
+
+  FunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-app"
+      RetentionInDays: 14
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-app:*"
+        - PolicyName: secrets-table
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Note what is missing: GetItem, Query and Scan. The application
+              # cannot read a secret without destroying it, because the only
+              # read path it is permitted is DeleteItem + ReturnValues=ALL_OLD.
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt SecretsTable.Arn
+
+  AppFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: FunctionLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-app"
+      Runtime: python3.12
+      Architectures: [arm64]   # Graviton: cheaper per ms, same code.
+      Handler: index.handler
+      Role: !GetAtt FunctionRole.Arn
+      MemorySize: 256
+      Timeout: 10
+      ReservedConcurrentExecutions: !If [ReserveConcurrency, !Ref MaxConcurrency, !Ref "AWS::NoValue"]
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref SecretsTable
+          MAX_TTL_HOURS: "168"
+      Code:
+        # Placeholder only. deploy.sh always follows the stack deploy with an
+        # `aws lambda update-function-code` that ships src/ as a zip.
+        ZipFile: |
+          def handler(event, context):
+              return {"statusCode": 503, "body": "Deploying - run ./deploy.sh"}
+
+  AppFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt AppFunction.Arn
+      AuthType: NONE
+      InvokeMode: BUFFERED
+
+  # Two statements, not one. A Function URL with AuthType NONE returns 403 to
+  # every request unless the resource policy grants BOTH lambda:InvokeFunctionUrl
+  # and lambda:InvokeFunction to principal "*" under the FunctionUrlAuthType
+  # condition. AWS::Lambda::Permission takes a single action, so it takes two
+  # resources. DependsOn matters too: the grant must land after the URL exists.
+  AppFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    DependsOn: AppFunctionUrl
+    Properties:
+      FunctionName: !GetAtt AppFunction.Arn
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  AppFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    DependsOn: AppFunctionUrl
+    Properties:
+      FunctionName: !GetAtt AppFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+Outputs:
+  AppUrl:
+    Description: Public URL of the Vanish app.
+    Value: !GetAtt AppFunctionUrl.FunctionUrl
+  FunctionName:
+    Description: Lambda function name (used by deploy.sh).
+    Value: !Ref AppFunction
+  TableName:
+    Description: DynamoDB table holding ciphertext.
+    Value: !Ref SecretsTable
