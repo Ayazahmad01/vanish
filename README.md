@@ -1,34 +1,46 @@
 # Vanish
 
-**Live demo:** https://ccast2nqrvpjkelfccmvecgzsa0jdrqh.lambda-url.eu-north-1.on.aws/
+**One-time encrypted secret links · AWS serverless · Browser-side cryptography**
 
-**One-time, zero-knowledge secret links.** Paste a credential, get a link, send it. The
-recipient opens it once and the ciphertext is deleted from AWS in the same operation that
-returns it. The decryption key never reaches the server — it rides in the URL fragment,
-which browsers do not transmit.
+[Architecture](#architecture) · [Local development](#develop-and-test-locally) · [Verification](#verification) · [Limitations](#limits-honest-ones)
+
+**Project demo (existing link):** https://ccast2nqrvpjkelfccmvecgzsa0jdrqh.lambda-url.eu-north-1.on.aws/
+
+Vanish is a privacy-oriented serverless prototype for sharing a secret through an encrypted, single-use link.
+The recipient reveals the secret once; the ciphertext is removed from DynamoDB by the same operation that
+returns it. In the implemented flow, the decryption key remains in the browser's URL fragment, which is not
+sent to the server in the HTTP request. Use fictional sample text in the public demo, not real credentials.
 
 ![Architecture](assets/architecture.png)
 
 ## Why
 
 Sharing an API key or a database password over Slack or email leaves a permanent copy in
-someone else's search index. Vanish makes the copy temporary by construction and makes the
-server useless to an attacker: it holds ciphertext it has no key for, and it is not even
-granted IAM permission to read that ciphertext without destroying it.
+someone else's search index. Vanish demonstrates an alternative: the application stores ciphertext,
+and its Lambda role is not granted permission to read a stored item through a non-destructive database
+operation. This reduces the amount of plaintext handled by the backend, but does not remove the need to trust the browser code,
+link delivery channel, deployment and infrastructure.
+
+## Product walkthrough
+
+| Create a link | Reveal a link |
+| :--- | :--- |
+| ![Vanish create-link interface](assets/screenshot-create.png) | ![Vanish reveal-link interface](assets/screenshot-reveal.png) |
+| Enter sample text and select a lifetime. | Open the resulting URL and explicitly reveal the secret. |
 
 ## Architecture
 
 | Piece | What it does |
 |---|---|
 | **Lambda Function URL** | One `python3.12` / arm64 function serves both the HTML UI and the JSON API. No API Gateway, no CloudFront, no S3 bucket. |
-| **DynamoDB** | Single table: `id` (partition key), `ciphertext`, `expiresAt`. TTL sweeps expired items for free. Provisioned 5 RCU / 5 WCU, inside the always-free allowance. |
-| **IAM role** | Grants `PutItem` and `DeleteItem` only. `GetItem`, `Query` and `Scan` are not granted, so a non-destructive read is impossible. |
+| **DynamoDB** | Single table: `id` (partition key), `ciphertext`, `expiresAt`. TTL sweeps expired items. Provisioned 5 RCU / 5 WCU. |
+| **IAM role** | Grants `PutItem` and `DeleteItem` only. `GetItem`, `Query` and `Scan` are not granted, so this role cannot use those non-destructive read operations. |
 | **CloudFormation** | One template, one `deploy.sh`, one `destroy.sh`. Nothing is created by hand. |
 
 ### Three design decisions worth knowing
 
 1. **The key travels in the fragment.** `…/s/<id>#<key>`. Everything after `#` stays in the
-   browser, so AWS never sees a key even in access logs.
+   browser in the intended flow; it is not transmitted in the HTTP URL.
 2. **Reads are atomic destroys.** `DeleteItem` with `ConditionExpression: attribute_exists(id)`
    and `ReturnValues: ALL_OLD` returns the payload and removes it in one call. Two concurrent
    readers cannot both win, and there is no read-then-delete window to crash in.
@@ -37,19 +49,21 @@ granted IAM permission to read that ciphertext without destroying it.
 
 ## Deploy
 
+The following commands provision or remove real AWS resources. Run only in a deliberately configured AWS account with an understood budget.
 Requires AWS CLI v2 configured with credentials, plus `zip`.
 
 ```bash
-git clone <your-repo-url> && cd vanish
+git clone https://github.com/Ayazahmad01/vanish.git
+cd vanish
 ./deploy.sh                        # ~2 minutes
 # PROJECT=mysecrets AWS_REGION=eu-west-1 ./deploy.sh
 ```
 
 The script deploys the CloudFormation stack, packages `src/` and publishes it with
-`aws lambda update-function-code`, then prints the live URL. Re-run it any time — it is
-idempotent and always reapplies the code after the stack update.
+`aws lambda update-function-code`, then prints the live URL. The script is intended to be idempotent
+and reapplies the code after the stack update.
 
-Tear everything down with:
+To remove the project resources only when you intend to do so, run:
 
 ```bash
 ./destroy.sh
@@ -70,27 +84,35 @@ The end-to-end test drives the actual UI in Chromium and asserts what matters: t
 blob contains no plaintext and no key, the second open returns 404, a wrong key fails to
 decrypt, and a link visited without its fragment warns instead of burning.
 
+## Verification
+
+The repository includes a local in-memory DynamoDB stand-in, 15 handler test methods and a Chromium end-to-end script.
+These checks cover routing, atomic consumption, expiration, payload validation and browser decryption. The existing
+project documentation describes 19 end-to-end checks. These counts describe the included checks and prior documentation,
+not a new test run for this README update.
+
 ## Cost
 
-At demo volume this runs at $0. The Lambda free tier covers 1M requests and 400,000 GB-seconds
-a month; DynamoDB's always-free allowance covers 25 GB and 25 RCU/WCU; TTL deletions are not
-billed.
+The template is sized for low-volume demonstration use: provisioned DynamoDB at 5 RCU / 5 WCU,
+one Lambda function and a Function URL. Actual charges depend on the AWS account, region, current pricing,
+free-tier eligibility and usage. Check the applicable AWS pricing and billing dashboard before deploying;
+a $0 total bill is not guaranteed.
 
-The `MaxConcurrency` parameter reserves concurrency as a blast-radius cap, but it defaults to
-`0` (off). A brand-new AWS account has a total concurrency quota of 10, and Lambda rejects any
-reservation that would leave fewer than 10 unreserved — so on a new account the deploy fails
-with `UnreservedConcurrentExecution below its minimum value of [10]` unless this stays at 0.
-Once your account quota is raised, set it to 5 or 10.
+The `MaxConcurrency` template parameter defaults to `0` (no reservation). If Lambda rejects a reservation
+with `UnreservedConcurrentExecution below its minimum value of [10]`, review the account's current concurrency
+quota and leave the parameter at its documented default until the desired reservation is supported. Concurrency
+settings alone do not cap total AWS charges.
 
 ## Limits (honest ones)
 
-- The endpoint is public and unauthenticated. Reserved concurrency is the only rate limit;
-  put it behind CloudFront + WAF before real use.
+- This is a technical demonstration, not an independently audited or production-certified secret-management service.
+- The endpoint is public and unauthenticated. The repository does not implement application-level rate limiting;
+  review access controls, abuse prevention and cost controls before real use.
 - Anyone with the link is the recipient. That is the design — share the link over a channel
   the sender trusts.
 - Whoever serves the JavaScript can change it. Zero-knowledge here means "the running server
   never receives a key", not "you never have to trust the deployer".
-- Max payload 96 KB; max TTL 7 days.
+- The server accepts up to 96 KB of ciphertext and up to seven days of TTL by default.
 
 ## Layout
 
