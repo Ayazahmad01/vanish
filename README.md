@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="docs/project-cover.svg" alt="Vanish project cover" width="100%">
+</div>
+
 # Vanish
 
 **One-time encrypted secret links · AWS serverless · Browser-side cryptography**
